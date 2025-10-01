@@ -1,0 +1,215 @@
+# muskan_runner/main.py
+"""
+ASGI app for Muskan runner. Serves UI, chat endpoint, runs listing, SSE events and download.
+Usage:
+  PYTHONPATH=. uvicorn muskan_runner.main:app --host 0.0.0.0 --port 8080 --reload
+"""
+import sys
+from pathlib import Path
+import time
+import asyncio
+import json
+import logging
+
+from fastapi import FastAPI, Request, BackgroundTasks
+from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("muskan.runner")
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# try to import helpers from repo; if some are missing, we continue with fallbacks
+try:
+    from muskan_utils.command_parser import parse_command, normalize_target
+except Exception:
+    # basic fallback parser
+    def parse_command(text: str):
+        t = (text or "").strip()
+        lt = t.lower()
+        if lt.startswith("sqli"):
+            parts = t.split()
+            return ("sqli", parts[1] if len(parts) > 1 else None)
+        if lt.startswith("xss"):
+            parts = t.split()
+            return ("xss", parts[1] if len(parts) > 1 else None)
+        if "bug" in lt:
+            parts = t.split()
+            return ("bugbounty", parts[-1] if len(parts) > 1 else None)
+        return ("chat", None)
+    def normalize_target(t): return t
+
+# try to import model client (retrieval) - fallback simple echo
+try:
+    from utils.model_client import query_model_with_retrieval
+except Exception:
+    def query_model_with_retrieval(text, k=4):
+        return {"reply": f"Muskan here — I heard: {text}", "retrieval": []}
+
+# try import planner; fallback error
+try:
+    from muskan_ai import planner
+except Exception:
+    planner = None
+
+app = FastAPI(title="Muskan Runner")
+
+# serve static UI if present
+static_dir = ROOT / "static"
+if static_dir.exists():
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    templates = Jinja2Templates(directory=str(static_dir / "templates"))
+else:
+    templates = None
+
+class ChatRequest(BaseModel):
+    message: str = None
+    text: str = None
+
+@app.get("/", response_class=HTMLResponse)
+async def root(request: Request):
+    if templates:
+        return templates.TemplateResponse("index.html", {"request": request})
+    return HTMLResponse("<h1>Muskan Runner</h1><p>No static UI found.</p>")
+
+@app.get("/status")
+def status():
+    return {"status": "ok", "time": int(time.time())}
+
+@app.post("/api/chat")
+async def api_chat(req: ChatRequest, background: BackgroundTasks):
+    text = (req.text or req.message or "").strip()
+    log.info("api_chat received: %s", text)
+    if not text:
+        return JSONResponse({"error":"empty message"}, status_code=400)
+
+    mode, target = parse_command(text)
+    # talk to model (retrieval)
+    try:
+        model_resp = query_model_with_retrieval(text)
+        if isinstance(model_resp, dict):
+            reply = model_resp.get("reply", f"Muskan: I heard {text}")
+            retrieval = model_resp.get("retrieval", [])
+        else:
+            reply = str(model_resp)
+            retrieval = []
+    except Exception as e:
+        log.exception("model query failed")
+        reply = f"Muskan (error): {e}"
+        retrieval = []
+
+    run_id = None
+
+    if mode in ("sqli", "xss", "bugbounty"):
+        if not target:
+            return {"reply": f"Please provide a target URL for {mode}. Example: `{mode} http://target/`"}
+        target_norm = normalize_target(target)
+        run_id = f"{mode}_{int(time.time())}"
+        run_dir = ROOT / "runs" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        # queue planner run in background
+        if planner:
+            async def _bg_run():
+                try:
+                    # call planner.run_plan_for_mode (async)
+                    await planner.run_plan_for_mode(target_norm, mode, run_id, str(run_dir))
+                except Exception as e:
+                    # ensure events logged
+                    try:
+                        from muskan_ai.planner import append_event
+                        append_event(run_dir, {"status":"error","message":str(e)})
+                    except Exception:
+                        pass
+                    log.exception("planner run failed")
+            background.add_task(asyncio.create_task, _bg_run())
+            reply = f"{reply}\n\nQueued {mode} run: {run_id}"
+        else:
+            reply = f"{reply}\n\nPlanner not available on this installation."
+    return {"reply": reply, "message": reply, "text": reply, "retrieval": retrieval, "mode": mode, "target": target, "run_id": run_id}
+
+# SSE tail of events.jsonl
+@app.get("/api/events/{run_id}")
+async def sse_events(run_id: str):
+    run_dir = ROOT / "runs" / run_id
+    evfile = run_dir / "events.jsonl"
+
+    async def tail():
+        pos = 0
+        while True:
+            try:
+                if evfile.exists():
+                    text = evfile.read_text(errors="ignore")
+                    lines = [l for l in text.splitlines() if l.strip()]
+                    for l in lines[pos:]:
+                        try:
+                            json.loads(l)
+                            yield f"data: {l}\n\n"
+                        except Exception:
+                            safe = json.dumps({"message": l})
+                            yield f"data: {safe}\n\n"
+                    pos = len(lines)
+            except Exception as e:
+                yield f"data: {json.dumps({'status':'error','message':str(e)})}\n\n"
+            await asyncio.sleep(1.0)
+    return StreamingResponse(tail(), media_type="text/event-stream")
+
+@app.get("/api/runs")
+def list_runs():
+    runs_dir = ROOT / "runs"
+    if not runs_dir.exists():
+        return {"runs": []}
+    runs = []
+    for p in sorted(runs_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if p.is_dir():
+            runs.append(p.name)
+    return {"runs": runs}
+
+@app.get("/api/runs/{run_id}")
+def run_info(run_id: str):
+    run_dir = ROOT / "runs" / run_id
+    if not run_dir.exists():
+        return JSONResponse({"error":"run not found"}, status_code=404)
+    files = [str(p.name) for p in run_dir.iterdir() if p.is_file()]
+    # try to show summary if exists
+    summary = {}
+    s = run_dir / "summary.json"
+    if s.exists():
+        try:
+            summary = json.loads(s.read_text(errors="ignore"))
+        except Exception:
+            summary = {}
+    return {"run_id": run_id, "files": files, "summary": summary}
+
+# download merged or detailed report; if missing, attempt to generate merged via tool
+@app.get("/api/runs/{run_id}/download")
+def download_report(run_id: str):
+    run_dir = ROOT / "runs" / run_id
+    if not run_dir.exists():
+        return JSONResponse({"error":"run not found"}, status_code=404)
+    merged = run_dir / f"merged_report_{run_id}.html"
+    detailed = run_dir / "report_detailed.html"
+    if merged.exists():
+        return FileResponse(str(merged), media_type="text/html", filename=merged.name)
+    if detailed.exists():
+        return FileResponse(str(detailed), media_type="text/html", filename=detailed.name)
+    # try to generate merged on the fly if tool exists
+    gen = ROOT / "tools" / "merge_run_to_single_html.py"
+    if gen.exists():
+        try:
+            subprocess = __import__("subprocess")
+            subprocess.run(["python3", str(gen), str(run_dir)], check=False, timeout=120)
+            if merged.exists():
+                return FileResponse(str(merged), media_type="text/html", filename=merged.name)
+        except Exception as e:
+            log.exception("failed to run merge tool: %s", e)
+    return JSONResponse({"error":"no report available"}, status_code=404)
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("muskan_runner.main:app", host="0.0.0.0", port=8080, reload=True)

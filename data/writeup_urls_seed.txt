@@ -1,0 +1,16 @@
+https://infosecwriteups.com/how-i-found-my-first-sql-injection-a6ac6e1add39
+https://infosecwriteups.com/finding-my-first-sql-injection-on-hackerone-6a031ab5aa1
+https://infosecwriteups.com/mastering-sql-injection-recon-step-by-step-guide-for-bug-bounty-hunters-9f493fb058dd
+https://infosecwriteups.com/critical-blind-sql-injection-leads-to-4-134-7-30-days-d8918ff3d2d0
+https://owasp.org/www-project-juice-shop/
+https://pwning.owasp-juice.shop/companion-guide/latest/part2/README.html
+https://github.com/bsqrl/juice-shop-walkthrough
+https://rahulk2903.medium.com/owasp-juice-shop-tryhackme-walkthrough-4ddd4343f8e3
+https://systemweakness.com/owasp-juice-shop-tryhackme-walkthrough-2023-detailed-bea74989325b
+https://cspanias.github.io/posts/DVWA-SQL-Injection/
+https://github.com/kashrathod19/SQL-Injection-DVWA-SOLUTION
+https://hackerone.com/reports/2737595
+https://hackerone.com/reports/1081145
+https://hackerone.com/reports/531051
+https://infosecwriteups.com/bypassing-filters-via-xml-encoding-to-perform-sql-injection-for-bug-hunting-with-with-burpsuite-1db9b7b486e8
+https://www.evolvesecurity.com/blog-posts/tools-of-the-trade-your-ally-in-uncovering-sql-injection-vulnerabilities

@@ -1,0 +1,186 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Muskan — Bug Bounty Assistant</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root{
+      --bg:#0f1313;
+      --panel:#0e1112;
+      --accent:#9b59b6;
+      --bubble:#2f3436;
+      --muted:#9aa0a4;
+      --danger:#5a0d0d;
+    }
+    html,body{height:100%;margin:0;background:linear-gradient(#0b0d0d,#0b0d0f);font-family:Inter, Arial, sans-serif}
+    header{text-align:center;padding:28px 0;color:#fff;font-size:36px;font-weight:700}
+    .container{max-width:1100px;margin:0 auto;padding:0 18px 28px}
+    .chat-panel{background:#0b0c0d;border-radius:12px;padding:28px 28px 56px;box-shadow:0 12px 30px rgba(2,6,8,0.6);min-height:420px}
+    .input-row{display:flex;gap:12px;position:relative;margin-top:18px}
+    .input-box{flex:1;padding:10px;border-radius:10px;border:2px solid rgba(255,255,255,0.08);background:#fff;color:#111;font-size:16px;height:42px;resize:none}
+    .send-btn{background:#2f8c47;color:#fff;border:none;padding:10px 16px;border-radius:8px;cursor:pointer;font-weight:700;font-size:16px;height:42px;display:flex;align-items:center;justify-content:center}
+    .message{background:linear-gradient(90deg,#7b3dd9,#45a1f5);color:white;padding:14px 18px;border-radius:12px;display:inline-block;float:right;max-width:70%;margin:8px 0}
+    .event{background:#303436;color:#ddd;padding:12px 16px;border-radius:10px;display:block;clear:both;margin:10px 0;max-width:95%}
+    .error{background:var(--danger);color:#ffd6d6;padding:12px 16px;border-radius:8px;margin:10px 0}
+    .hint{background:#3b3f41;color:#ddd;padding:14px;border-radius:8px;margin:10px 0}
+    .top-hint{background:#3a2a36;color:#f1e6f1;padding:12px 14px;border-radius:10px;margin-bottom:12px}
+    .bottom-space{height:40px}
+    /* bottom bar smaller */
+    .bottom-bar{position:fixed;left:0;right:0;bottom:10px;padding:0 12px;display:flex;justify-content:center}
+    .bottom-inner{max-width:1100px;display:flex;width:100%}
+    .run-meta{background:#141616;color:#ccc;padding:10px;border-radius:10px;margin:6px 0;font-size:13px}
+    .download-btn{display:inline-block;background:#3b7bd9;color:white;padding:8px 12px;border-radius:8px;text-decoration:none;margin-left:8px}
+    .clearfix::after{content:"";display:block;clear:both}
+  </style>
+</head>
+<body>
+  <header>Muskan — Bug Bounty Assistant</header>
+  <div class="container">
+    <div class="chat-panel" id="chat-panel">
+      <div class="top-hint">Conversational AI · non-destructive by default. Enter to send, Shift+Enter for newline.</div>
+      <div id="messages-area">
+        <div class="hint">Muskan here — say 'sqli http://target/' or 'bug bounty http://target/' to start.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bottom-bar">
+    <div class="bottom-inner">
+      <textarea id="msg" class="input-box" placeholder="Type a message..."></textarea>
+      <button id="send" class="send-btn">Send</button>
+    </div>
+  </div>
+
+  <script>
+    const messagesArea = document.getElementById('messages-area');
+    const sendBtn = document.getElementById('send');
+    const msgBox = document.getElementById('msg');
+
+    let activePolls = {}; 
+    let seenEvents = {}; 
+
+    function appendUser(text){
+      const d = document.createElement('div');
+      d.className = 'message clearfix';
+      d.innerText = text;
+      messagesArea.appendChild(d);
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+    function appendEvent(text){
+      const d = document.createElement('div');
+      d.className = 'event';
+      d.innerText = text;
+      messagesArea.appendChild(d);
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+    function appendError(text){
+      const d = document.createElement('div');
+      d.className = 'error';
+      d.innerText = text;
+      messagesArea.appendChild(d);
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+
+    async function sendMessage(){
+      const text = msgBox.value.trim();
+      if(!text) return;
+      appendUser(text);
+      msgBox.value = '';
+      try{
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({text})
+        });
+        const data = await res.json();
+        if(data.reply) appendEvent(data.reply);
+        if(data.run_id){
+          pollStatus(data.run_id);
+        }
+      }catch(e){
+        appendError("Send error: " + (e.message || e));
+      }
+    }
+
+    sendBtn.addEventListener('click', sendMessage);
+    msgBox.addEventListener('keydown', (e)=>{
+      if(e.key === 'Enter' && !e.shiftKey){
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    async function pollOnce(run_id){
+      try{
+        const res = await fetch('/api/status/' + encodeURIComponent(run_id));
+        const text = await res.text();
+        let data;
+        try{
+          data = JSON.parse(text);
+        }catch(err){
+          const snippet = text.length > 300 ? text.slice(0,300) + '…' : text;
+          appendError("Poll error: " + (err.message || "invalid JSON") + " — server response: " + snippet);
+          return {done:false};
+        }
+        const events = data.events || [];
+        const status = data.status || 'unknown';
+        const prev = seenEvents[run_id] || 0;
+        for(let i = prev; i < events.length; i++){
+          const e = events[i];
+          appendEvent((e.time ? e.time + " — " : "") + e.message);
+        }
+        seenEvents[run_id] = events.length;
+        if(status === 'completed' || status === 'error'){
+          const dlId = 'dl-' + run_id;
+          if(!document.getElementById(dlId)){
+            const runDirLink = '/api/report/' + encodeURIComponent(run_id);
+            const el = document.createElement('a');
+            el.href = runDirLink;
+            el.className = 'download-btn';
+            el.innerText = '⬇️ Download report';
+            el.id = dlId;
+            el.target = '_blank';
+            messagesArea.appendChild(el);
+            window.scrollTo(0, document.body.scrollHeight);
+          }
+          return {done:true};
+        }
+        return {done:false};
+      }catch(e){
+        appendError("Poll error: " + (e.message || e));
+        return {done:false};
+      }
+    }
+
+    function pollStatus(run_id){
+      if(activePolls[run_id]) return; 
+      seenEvents[run_id] = 0;
+      let interval = setInterval(async ()=>{
+        const r = await pollOnce(run_id);
+        if(r.done){
+          clearInterval(interval);
+          delete activePolls[run_id];
+        }
+      }, 1200);
+      pollOnce(run_id).then((r)=>{
+        if(r.done){
+          clearInterval(interval);
+          delete activePolls[run_id];
+        }
+      });
+      activePolls[run_id] = interval;
+    }
+
+    messagesArea.addEventListener('click', (e)=>{
+      const el = e.target;
+      if(el && el.classList.contains('message')){
+        msgBox.value = el.innerText;
+        msgBox.focus();
+      }
+    });
+
+    window.setTimeout(()=>msgBox.focus(), 300);
+  </script>
+</body>
+</html>
